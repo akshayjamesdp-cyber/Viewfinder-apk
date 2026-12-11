@@ -1,0 +1,1243 @@
+# Builds the Viewfinder Pro APK online. Uses index.html from this repo. Run from the Actions tab.
+name: Build APK v2
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Create project
+        run: |
+          mkdir -p proj/$(dirname settings.gradle)
+          cat > proj/settings.gradle <<'EOF_FILE'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "ViewfinderPro"
+          include ':app'
+          EOF_FILE
+          mkdir -p proj/$(dirname build.gradle)
+          cat > proj/build.gradle <<'EOF_FILE'
+          plugins { id 'com.android.application' version '8.5.2' apply false }
+          EOF_FILE
+          mkdir -p proj/$(dirname gradle.properties)
+          cat > proj/gradle.properties <<'EOF_FILE'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          EOF_FILE
+          mkdir -p proj/$(dirname app/build.gradle)
+          cat > proj/app/build.gradle <<'EOF_FILE'
+          plugins { id 'com.android.application' }
+          android {
+            namespace 'com.akshai.viewfinder'
+            compileSdk 34
+            signingConfigs {
+              debug {
+                storeFile file('debug.p12')
+                storePassword 'android'
+                keyAlias 'key0'
+                keyPassword 'android'
+                storeType 'pkcs12'
+              }
+            }
+            defaultConfig {
+              applicationId 'com.akshai.viewfinder'
+              minSdk 24
+              targetSdk 34
+              versionCode 20
+              versionName '5.1'
+            }
+            buildTypes { debug { signingConfig signingConfigs.debug } }
+          }
+          dependencies { implementation 'androidx.webkit:webkit:1.11.0' }
+          EOF_FILE
+          mkdir -p proj/$(dirname app/src/main/AndroidManifest.xml)
+          cat > proj/app/src/main/AndroidManifest.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.CAMERA"/>
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28"/>
+            <uses-feature android:name="android.hardware.camera" android:required="false"/>
+            <application android:label="Viewfinder Pro" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher_round" android:hardwareAccelerated="true" android:usesCleartextTraffic="true" android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen">
+              <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="sensorLandscape" android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF_FILE
+          mkdir -p proj/$(dirname app/src/main/java/com/akshai/viewfinder/MainActivity.java)
+          cat > proj/app/src/main/java/com/akshai/viewfinder/MainActivity.java <<'EOF_FILE'
+          package com.akshai.viewfinder;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.ContentValues;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.content.res.Configuration;
+          import android.database.Cursor;
+          import android.graphics.ImageFormat;
+          import android.graphics.Rect;
+          import android.graphics.SurfaceTexture;
+          import android.graphics.YuvImage;
+          import android.hardware.camera2.CameraCaptureSession;
+          import android.hardware.camera2.CameraCharacteristics;
+          import android.hardware.camera2.CameraDevice;
+          import android.hardware.camera2.CameraManager;
+          import android.hardware.camera2.CaptureRequest;
+          import android.hardware.camera2.params.StreamConfigurationMap;
+          import android.media.Image;
+          import android.media.ImageReader;
+          import android.media.MediaScannerConnection;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Environment;
+          import android.os.Handler;
+          import android.os.HandlerThread;
+          import android.print.PrintAttributes;
+          import android.print.PrintManager;
+          import android.provider.MediaStore;
+          import android.provider.OpenableColumns;
+          import android.util.Base64;
+          import android.util.Range;
+          import android.util.Size;
+          import android.util.SizeF;
+          import android.view.Surface;
+          import android.view.View;
+          import android.view.WindowManager;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.PermissionRequest;
+          import android.webkit.WebChromeClient;
+          import android.webkit.WebResourceRequest;
+          import android.webkit.WebResourceResponse;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import androidx.webkit.WebViewAssetLoader;
+          import java.io.BufferedReader;
+          import java.io.ByteArrayOutputStream;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.InputStream;
+          import java.io.InputStreamReader;
+          import java.io.OutputStream;
+          import java.net.InetAddress;
+          import java.net.ServerSocket;
+          import java.net.Socket;
+          import java.nio.ByteBuffer;
+          import java.nio.charset.StandardCharsets;
+          import java.util.ArrayList;
+          import java.util.Collections;
+          import java.util.Comparator;
+          import java.util.List;
+          import java.util.Locale;
+          import java.util.Set;
+          import java.util.concurrent.CopyOnWriteArrayList;
+
+          public class MainActivity extends Activity {
+            private static final int REQ_CAMERA_NATIVE = 101;
+            private static final int REQ_CAMERA_WEB = 102;
+            private static final int REQ_PICK_LUT = 201;
+            private static final int REQ_STORAGE_LEGACY = 301;
+
+            WebView w;
+            PermissionRequest pendingWebPerm;
+
+            // Native Camera2 + Localhost MJPEG Stream Server
+            private HandlerThread camThread;
+            private Handler camHandler;
+            private CameraDevice cameraDevice;
+            private CameraCaptureSession captureSession;
+            private CaptureRequest.Builder previewReqBuilder;
+            private ImageReader imageReader;
+            private String activeCameraId = "0";
+            private float activeZoomRatio = 1.0f;
+            private int activeSensorOri = 90;
+            private boolean nativeCamWanted = false;
+            private int mjpegPort = 0;
+            private ServerSocket mjpegServer;
+            private final CopyOnWriteArrayList<OutputStream> mjpegClients = new CopyOnWriteArrayList<>();
+
+            static class LensSpec {
+              String cameraId;
+              float physFocalMm;
+              float physW;
+              float physH;
+              float ffEqMm;
+              float mp;
+              String label;
+              boolean isMain;
+              float zoomRatio;
+              boolean useZoomRatio;
+            }
+
+            private static String escJson(String s) {
+              if (s == null) return "";
+              return s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ").replace("\r", "");
+            }
+
+            private int computeDisplayRotationDeg() {
+              try {
+                int rot = getWindowManager().getDefaultDisplay().getRotation();
+                if (rot == Surface.ROTATION_90) return 90;
+                if (rot == Surface.ROTATION_180) return 180;
+                if (rot == Surface.ROTATION_270) return 270;
+              } catch (Throwable ignored) {}
+              return 90;
+            }
+
+            private int computeStreamRotation(int sensorOri) {
+              int deviceDeg = computeDisplayRotationDeg();
+              return (sensorOri - deviceDeg + 360) % 360;
+            }
+
+            private void startCameraThread() {
+              if (camThread == null) {
+                camThread = new HandlerThread("Camera2Bg");
+                camThread.start();
+                camHandler = new Handler(camThread.getLooper());
+              }
+            }
+
+            private void startMjpegServer() {
+              if (mjpegServer != null && mjpegPort > 0) return;
+              try {
+                mjpegServer = new ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"));
+                mjpegPort = mjpegServer.getLocalPort();
+                Thread acceptThread = new Thread(new Runnable() {
+                  public void run() {
+                    while (mjpegServer != null && !mjpegServer.isClosed()) {
+                      try {
+                        final Socket client = mjpegServer.accept();
+                        client.setTcpNoDelay(true);
+                        OutputStream os = client.getOutputStream();
+                        String hdr =
+                            "HTTP/1.1 200 OK\r\n" +
+                            "Access-Control-Allow-Origin: *\r\n" +
+                            "Cache-Control: no-store, no-cache, must-revalidate, max-age=0\r\n" +
+                            "Pragma: no-cache\r\n" +
+                            "Connection: close\r\n" +
+                            "Content-Type: multipart/x-mixed-replace; boundary=frame\r\n\r\n";
+                        os.write(hdr.getBytes(StandardCharsets.US_ASCII));
+                        os.flush();
+                        mjpegClients.add(os);
+                      } catch (Throwable ignored) {}
+                    }
+                  }
+                }, "MjpegServer");
+                acceptThread.setDaemon(true);
+                acceptThread.start();
+              } catch (Throwable ignored) {}
+            }
+
+            private void closeAllMjpegClients() {
+              for (OutputStream os : mjpegClients) {
+                try { os.close(); } catch (Throwable ignored) {}
+              }
+              mjpegClients.clear();
+            }
+
+            private void broadcastJpegFrame(byte[] jpeg) {
+              if (jpeg == null || jpeg.length == 0 || mjpegClients.isEmpty()) return;
+              byte[] partHeader = (
+                  "--frame\r\n" +
+                  "Content-Type: image/jpeg\r\n" +
+                  "Content-Length: " + jpeg.length + "\r\n\r\n"
+              ).getBytes(StandardCharsets.US_ASCII);
+              byte[] partFooter = "\r\n".getBytes(StandardCharsets.US_ASCII);
+
+              for (OutputStream os : mjpegClients) {
+                try {
+                  os.write(partHeader);
+                  os.write(jpeg);
+                  os.write(partFooter);
+                  os.flush();
+                } catch (Throwable e) {
+                  mjpegClients.remove(os);
+                  try { os.close(); } catch (Throwable ignored) {}
+                }
+              }
+            }
+
+            private static byte[] yuv420ToNv21(Image image) {
+              int width = image.getWidth();
+              int height = image.getHeight();
+              int ySize = width * height;
+              int uvSize = width * height / 4;
+              byte[] nv21 = new byte[ySize + uvSize * 2];
+
+              ByteBuffer yBuffer = image.getPlanes()[0].getBuffer();
+              ByteBuffer uBuffer = image.getPlanes()[1].getBuffer();
+              ByteBuffer vBuffer = image.getPlanes()[2].getBuffer();
+
+              int yRowStride = image.getPlanes()[0].getRowStride();
+              int yPixelStride = image.getPlanes()[0].getPixelStride();
+              int pos = 0;
+
+              if (yPixelStride == 1 && yRowStride == width) {
+                yBuffer.get(nv21, 0, ySize);
+                pos = ySize;
+              } else {
+                for (int row = 0; row < height; row++) {
+                  int rowStart = row * yRowStride;
+                  for (int col = 0; col < width; col++) {
+                    nv21[pos++] = yBuffer.get(rowStart + col * yPixelStride);
+                  }
+                }
+              }
+
+              int uvRowStride = image.getPlanes()[1].getRowStride();
+              int uvPixelStride = image.getPlanes()[1].getPixelStride();
+              int uvWidth = width / 2;
+              int uvHeight = height / 2;
+
+              for (int row = 0; row < uvHeight; row++) {
+                int rowStart = row * uvRowStride;
+                for (int col = 0; col < uvWidth; col++) {
+                  int idx = rowStart + col * uvPixelStride;
+                  nv21[pos++] = vBuffer.get(idx);
+                  nv21[pos++] = uBuffer.get(idx);
+                }
+              }
+              return nv21;
+            }
+
+            private void closeNativeCamera() {
+              closeAllMjpegClients();
+              try {
+                if (captureSession != null) {
+                  captureSession.close();
+                  captureSession = null;
+                }
+              } catch (Throwable ignored) {}
+              previewReqBuilder = null;
+              try {
+                if (cameraDevice != null) {
+                  cameraDevice.close();
+                  cameraDevice = null;
+                }
+              } catch (Throwable ignored) {}
+              try {
+                if (imageReader != null) {
+                  imageReader.close();
+                  imageReader = null;
+                }
+              } catch (Throwable ignored) {}
+            }
+
+            private Size choosePreviewSize(CameraCharacteristics cc) {
+              try {
+                StreamConfigurationMap map = cc.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+                if (map != null) {
+                  Size[] sizes = map.getOutputSizes(ImageFormat.YUV_420_888);
+                  if (sizes != null && sizes.length > 0) {
+                    Size best = null;
+                    int bestScore = Integer.MAX_VALUE;
+                    for (Size s : sizes) {
+                      int w = s.getWidth();
+                      int h = s.getHeight();
+                      if (w < 640 || w > 1920) continue;
+                      float asp = w / (float) Math.max(1, h);
+                      int aspPenalty = Math.abs(asp - (16f / 9f)) < 0.08f ? 0 : 2000;
+                      int score = Math.abs(w - 1280) + aspPenalty;
+                      if (score < bestScore) {
+                        bestScore = score;
+                        best = s;
+                      }
+                    }
+                    if (best != null) return best;
+                    return sizes[0];
+                  }
+                }
+              } catch (Throwable ignored) {}
+              return new Size(1280, 720);
+            }
+
+            private void applyZoomToRequest(CaptureRequest.Builder req, CameraCharacteristics cc, float zoomRatio) {
+              if (req == null) return;
+              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Range<Float> zr = cc != null ? cc.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) : null;
+                float clamped = zoomRatio;
+                if (zr != null) {
+                  clamped = Math.max(zr.getLower(), Math.min(zr.getUpper(), zoomRatio));
+                }
+                req.set(CaptureRequest.CONTROL_ZOOM_RATIO, clamped);
+              } else if (cc != null && zoomRatio > 1.01f) {
+                Rect activeRect = cc.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+                if (activeRect != null) {
+                  int cx = activeRect.centerX();
+                  int cy = activeRect.centerY();
+                  int halfW = Math.max(1, Math.round((activeRect.width() / (2.0f * zoomRatio))));
+                  int halfH = Math.max(1, Math.round((activeRect.height() / (2.0f * zoomRatio))));
+                  req.set(CaptureRequest.SCALER_CROP_REGION, new Rect(cx - halfW, cy - halfH, cx + halfW, cy + halfH));
+                }
+              }
+            }
+
+            private void openNativeCamera(final String cameraId, final float zoomRatio) {
+              final String targetId = (cameraId != null && !cameraId.isEmpty()) ? cameraId : "0";
+              final float targetZoom = zoomRatio > 0.2f ? zoomRatio : 1.0f;
+              nativeCamWanted = true;
+
+              if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                activeCameraId = targetId;
+                activeZoomRatio = targetZoom;
+                runOnUiThread(new Runnable() {
+                  public void run() {
+                    requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA_NATIVE);
+                  }
+                });
+                return;
+              }
+
+              startMjpegServer();
+              startCameraThread();
+
+              camHandler.post(new Runnable() {
+                public void run() {
+                  // Fast zoom-only update if same logical camera is already streaming
+                  if (cameraDevice != null && captureSession != null && previewReqBuilder != null
+                      && targetId.equals(activeCameraId)) {
+                    try {
+                      CameraManager cmFast = (CameraManager) getSystemService(CAMERA_SERVICE);
+                      CameraCharacteristics ccFast = cmFast != null ? cmFast.getCameraCharacteristics(activeCameraId) : null;
+                      activeZoomRatio = targetZoom;
+                      applyZoomToRequest(previewReqBuilder, ccFast, activeZoomRatio);
+                      captureSession.setRepeatingRequest(previewReqBuilder.build(), null, camHandler);
+                      final int rotDeg = computeStreamRotation(activeSensorOri);
+                      runOnUiThread(new Runnable() {
+                        public void run() {
+                          if (w != null) {
+                            w.evaluateJavascript(
+                                "window.onNativeZoomUpdated && window.onNativeZoomUpdated(" + activeZoomRatio + "," + rotDeg + ");",
+                                null
+                            );
+                          }
+                        }
+                      });
+                      return;
+                    } catch (Throwable ignored) {}
+                  }
+
+                  activeCameraId = targetId;
+                  activeZoomRatio = targetZoom;
+                  closeNativeCamera();
+
+                  try {
+                    final CameraManager cm = (CameraManager) getSystemService(CAMERA_SERVICE);
+                    if (cm == null) return;
+                    final CameraCharacteristics cc = cm.getCameraCharacteristics(activeCameraId);
+                    final Size sz = choosePreviewSize(cc);
+                    Integer oriObj = cc.get(CameraCharacteristics.SENSOR_ORIENTATION);
+                    activeSensorOri = (oriObj != null) ? oriObj : 90;
+                    final int rotDeg = computeStreamRotation(activeSensorOri);
+
+                    imageReader = ImageReader.newInstance(sz.getWidth(), sz.getHeight(), ImageFormat.YUV_420_888, 2);
+                    imageReader.setOnImageAvailableListener(new ImageReader.OnImageAvailableListener() {
+                      private long lastFrameMs = 0;
+                      public void onImageAvailable(ImageReader reader) {
+                        Image image = null;
+                        try {
+                          image = reader.acquireLatestImage();
+                          if (image == null) return;
+                          long now = System.currentTimeMillis();
+                          if (now - lastFrameMs < 28) return; // Cap ~35 fps for smooth low-heat streaming
+                          lastFrameMs = now;
+                          if (mjpegClients.isEmpty()) return;
+
+                          byte[] nv21 = yuv420ToNv21(image);
+                          YuvImage yuv = new YuvImage(nv21, ImageFormat.NV21, image.getWidth(), image.getHeight(), null);
+                          ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                          yuv.compressToJpeg(new Rect(0, 0, image.getWidth(), image.getHeight()), 82, baos);
+                          broadcastJpegFrame(baos.toByteArray());
+                        } catch (Throwable ignored) {
+                        } finally {
+                          if (image != null) {
+                            try { image.close(); } catch (Throwable ignored) {}
+                          }
+                        }
+                      }
+                    }, camHandler);
+
+                    cm.openCamera(activeCameraId, new CameraDevice.StateCallback() {
+                      public void onOpened(CameraDevice device) {
+                        cameraDevice = device;
+                        try {
+                          final Surface surface = imageReader.getSurface();
+                          final CaptureRequest.Builder req = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
+                          req.addTarget(surface);
+                          req.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
+                          req.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
+                          if (activeZoomRatio != 1.0f) {
+                            applyZoomToRequest(req, cc, activeZoomRatio);
+                          }
+                          previewReqBuilder = req;
+
+                          device.createCaptureSession(Collections.singletonList(surface), new CameraCaptureSession.StateCallback() {
+                            public void onConfigured(CameraCaptureSession session) {
+                              captureSession = session;
+                              try {
+                                session.setRepeatingRequest(req.build(), null, camHandler);
+                                final String url = "http://127.0.0.1:" + mjpegPort + "/stream.mjpeg?cam=" + activeCameraId + "&t=" + System.currentTimeMillis();
+                                runOnUiThread(new Runnable() {
+                                  public void run() {
+                                    if (w != null) {
+                                      w.evaluateJavascript(
+                                          "window.onNativeCameraReady && window.onNativeCameraReady(" +
+                                          "\"" + escJson(url) + "\"," +
+                                          "\"" + escJson(activeCameraId) + "\"," +
+                                          activeZoomRatio + "," +
+                                          sz.getWidth() + "," + sz.getHeight() + "," + rotDeg + ");",
+                                          null
+                                      );
+                                    }
+                                  }
+                                });
+                              } catch (Throwable ignored) {}
+                            }
+                            public void onConfigureFailed(CameraCaptureSession session) {}
+                          }, camHandler);
+                        } catch (Throwable ignored) {}
+                      }
+                      public void onDisconnected(CameraDevice device) {
+                        try { device.close(); } catch (Throwable ignored) {}
+                        if (cameraDevice == device) cameraDevice = null;
+                      }
+                      public void onError(CameraDevice device, int error) {
+                        try { device.close(); } catch (Throwable ignored) {}
+                        if (cameraDevice == device) cameraDevice = null;
+                      }
+                    }, camHandler);
+                  } catch (final Throwable e) {
+                    runOnUiThread(new Runnable() {
+                      public void run() {
+                        if (w != null) {
+                          w.evaluateJavascript("window.onNativeCameraError && window.onNativeCameraError(\"" + escJson(String.valueOf(e.getMessage())) + "\");", null);
+                        }
+                      }
+                    });
+                  }
+                }
+              });
+            }
+
+            class Bridge {
+              @JavascriptInterface
+              public void print(final String jobName) {
+                runOnUiThread(new Runnable() {
+                  public void run() {
+                    String cleanName = (jobName != null && !jobName.trim().isEmpty())
+                        ? jobName.trim().replaceAll("[\\\\/:*?\"<>|]+", "_")
+                        : "Viewfinder Pro";
+                    PrintManager pm = (PrintManager) getSystemService(PRINT_SERVICE);
+                    PrintAttributes pa = new PrintAttributes.Builder().setMediaSize(PrintAttributes.MediaSize.ISO_A4).build();
+                    pm.print(cleanName, w.createPrintDocumentAdapter(cleanName), pa);
+                  }
+                });
+              }
+
+              @JavascriptInterface
+              public void print() {
+                print("Viewfinder Pro");
+              }
+
+              @JavascriptInterface
+              public String saveImageToGallery(String base64DataUrl, String fileName) {
+                try {
+                  if (base64DataUrl == null || base64DataUrl.isEmpty()) return "ERR:Empty image";
+                  String b64 = base64DataUrl;
+                  int commaIdx = b64.indexOf(',');
+                  if (commaIdx >= 0) b64 = b64.substring(commaIdx + 1);
+                  byte[] bytes = Base64.decode(b64, Base64.DEFAULT);
+                  String safeFile = (fileName != null && !fileName.trim().isEmpty())
+                      ? fileName.trim().replaceAll("[\\\\/:*?\"<>|]+", "_")
+                      : ("ViewfinderPro_" + System.currentTimeMillis() + ".jpg");
+
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    ContentValues values = new ContentValues();
+                    values.put(MediaStore.Images.Media.DISPLAY_NAME, safeFile);
+                    values.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg");
+                    values.put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/Viewfinder Pro");
+                    values.put(MediaStore.Images.Media.IS_PENDING, 1);
+
+                    Uri uri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
+                    if (uri == null) return "ERR:MediaStore insert failed";
+                    OutputStream os = getContentResolver().openOutputStream(uri);
+                    if (os == null) return "ERR:OutputStream null";
+                    os.write(bytes);
+                    os.flush();
+                    os.close();
+
+                    values.clear();
+                    values.put(MediaStore.Images.Media.IS_PENDING, 0);
+                    getContentResolver().update(uri, values, null, null);
+                    return "OK:" + safeFile;
+                  } else {
+                    if (checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+                      runOnUiThread(new Runnable() {
+                        public void run() {
+                          requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, REQ_STORAGE_LEGACY);
+                        }
+                      });
+                    }
+                    File picDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES);
+                    File appDir = new File(picDir, "Viewfinder Pro");
+                    if (!appDir.exists()) appDir.mkdirs();
+                    File outFile = new File(appDir, safeFile);
+                    FileOutputStream fos = new FileOutputStream(outFile);
+                    fos.write(bytes);
+                    fos.flush();
+                    fos.close();
+                    MediaScannerConnection.scanFile(MainActivity.this, new String[]{outFile.getAbsolutePath()}, new String[]{"image/jpeg"}, null);
+                    return "OK:" + safeFile;
+                  }
+                } catch (Throwable t) {
+                  return "ERR:" + String.valueOf(t.getMessage());
+                }
+              }
+
+              @JavascriptInterface
+              public void startNativeCamera(String cameraId, float zoomRatio) {
+                openNativeCamera(cameraId, zoomRatio);
+              }
+
+              @JavascriptInterface
+              public void stopNativeCamera() {
+                nativeCamWanted = false;
+                if (camHandler != null) {
+                  camHandler.post(new Runnable() {
+                    public void run() {
+                      closeNativeCamera();
+                    }
+                  });
+                }
+              }
+
+              @JavascriptInterface
+              public void pickLutFile() {
+                runOnUiThread(new Runnable() {
+                  public void run() {
+                    try {
+                      Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                      intent.addCategory(Intent.CATEGORY_OPENABLE);
+                      intent.setType("*/*");
+                      startActivityForResult(intent, REQ_PICK_LUT);
+                    } catch (Throwable ignored) {}
+                  }
+                });
+              }
+
+              @JavascriptInterface
+              public String getDeviceCameraInfo() {
+                String mfg = Build.MANUFACTURER != null ? Build.MANUFACTURER.trim() : "";
+                String mdl = Build.MODEL != null ? Build.MODEL.trim() : "";
+                String deviceModel;
+                if (!mfg.isEmpty() && !mdl.toLowerCase(Locale.US).startsWith(mfg.toLowerCase(Locale.US))) {
+                  deviceModel = mfg.substring(0, 1).toUpperCase(Locale.US) + mfg.substring(1) + " " + mdl;
+                } else {
+                  deviceModel = mdl.isEmpty() ? "Android Device" : mdl;
+                }
+
+                List<LensSpec> rawList = new ArrayList<>();
+                float logicalMinZoom = 1.0f;
+                float logicalMaxZoom = 1.0f;
+                String primaryBackId = null;
+                float primaryBackFf = 24.0f;
+
+                try {
+                  CameraManager cm = (CameraManager) getSystemService(CAMERA_SERVICE);
+                  if (cm != null) {
+                    String[] idList = cm.getCameraIdList();
+                    List<String> openableIds = new ArrayList<>();
+                    for (String oid : idList) openableIds.add(oid);
+
+                    for (String id : idList) {
+                      CameraCharacteristics cc = cm.getCameraCharacteristics(id);
+                      Integer facing = cc.get(CameraCharacteristics.LENS_FACING);
+                      if (facing == null || facing != CameraCharacteristics.LENS_FACING_BACK) continue;
+
+                      if (primaryBackId == null) {
+                        primaryBackId = id;
+                      }
+
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        Range<Float> zr = cc.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
+                        if (zr != null && (zr.getUpper() - zr.getLower()) > (logicalMaxZoom - logicalMinZoom)) {
+                          logicalMinZoom = zr.getLower();
+                          logicalMaxZoom = zr.getUpper();
+                          primaryBackId = id;
+                        }
+                      }
+
+                      float[] focals = cc.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+                      SizeF phys = cc.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
+                      if (focals != null && focals.length > 0 && phys != null) {
+                        float fMm = focals[0];
+                        float pw = phys.getWidth();
+                        float ph = phys.getHeight();
+                        if (fMm > 0.3f && pw > 1.0f && ph > 1.0f) {
+                          float mp = 0f;
+                          StreamConfigurationMap map = cc.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+                          if (map != null) {
+                            Size[] sizes = map.getOutputSizes(SurfaceTexture.class);
+                            if (sizes != null) {
+                              for (Size sz : sizes) {
+                                float curMp = (sz.getWidth() * (float) sz.getHeight()) / 1000000f;
+                                if (curMp > mp) mp = curMp;
+                              }
+                            }
+                          }
+                          float ffEq = fMm * (36.0f / pw);
+                          if (id.equals(primaryBackId) && ffEq >= 18.0f && ffEq <= 45.0f) {
+                            primaryBackFf = ffEq;
+                          }
+                          if (pw >= 2.8f && (mp == 0f || mp >= 4.0f) && ffEq >= 8.0f && ffEq <= 250.0f) {
+                            LensSpec spec = new LensSpec();
+                            spec.cameraId = id;
+                            spec.physFocalMm = fMm;
+                            spec.physW = pw;
+                            spec.physH = ph;
+                            spec.ffEqMm = ffEq;
+                            spec.mp = mp;
+                            spec.zoomRatio = 1.0f;
+                            spec.useZoomRatio = false;
+                            rawList.add(spec);
+                          }
+                        }
+                      }
+
+                      // Also inspect physical sub-cameras behind logical multi-camera (Android 9+ Pixel/Samsung/OnePlus/etc.)
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        try {
+                          Set<String> physIds = cc.getPhysicalCameraIds();
+                          if (physIds != null) {
+                            for (String pid : physIds) {
+                              if (openableIds.contains(pid)) continue;
+                              CameraCharacteristics pcc = cm.getCameraCharacteristics(pid);
+                              float[] pf = pcc.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+                              SizeF pphys = pcc.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
+                              if (pf == null || pf.length == 0 || pphys == null) continue;
+                              float fMm = pf[0];
+                              float pw = pphys.getWidth();
+                              float ph = pphys.getHeight();
+                              if (fMm <= 0.3f || pw < 2.8f || ph <= 1.0f) continue;
+                              float ffEq = fMm * (36.0f / pw);
+                              if (ffEq < 8.0f || ffEq > 250.0f) continue;
+
+                              LensSpec pspec = new LensSpec();
+                              pspec.cameraId = id;
+                              pspec.physFocalMm = fMm;
+                              pspec.physW = pw;
+                              pspec.physH = ph;
+                              pspec.ffEqMm = ffEq;
+                              pspec.mp = 12.0f;
+                              pspec.zoomRatio = ffEq / primaryBackFf;
+                              pspec.useZoomRatio = Math.abs(pspec.zoomRatio - 1.0f) > 0.08f;
+                              rawList.add(pspec);
+                            }
+                          }
+                        } catch (Throwable ignored) {}
+                      }
+                    }
+                  }
+                } catch (Throwable ignored) {}
+
+                if (primaryBackId == null) primaryBackId = "0";
+
+                Collections.sort(rawList, new Comparator<LensSpec>() {
+                  public int compare(LensSpec a, LensSpec b) {
+                    return Float.compare(a.ffEqMm, b.ffEqMm);
+                  }
+                });
+
+                List<LensSpec> lenses = new ArrayList<>();
+                for (LensSpec cand : rawList) {
+                  boolean merged = false;
+                  for (int i = 0; i < lenses.size(); i++) {
+                    LensSpec ex = lenses.get(i);
+                    if (Math.abs(ex.ffEqMm - cand.ffEqMm) < 1.8f) {
+                      if (!cand.useZoomRatio && ex.useZoomRatio) {
+                        lenses.set(i, cand);
+                      } else if (cand.mp > ex.mp + 1.0f) {
+                        lenses.set(i, cand);
+                      }
+                      merged = true;
+                      break;
+                    }
+                  }
+                  if (!merged) lenses.add(cand);
+                }
+
+                // Identify true 1x primary lens from primaryBackFf across any OEM focal length (23mm-35mm)
+                int mainIdx = 0;
+                float bestDiff = 9999f;
+                for (int i = 0; i < lenses.size(); i++) {
+                  float diff = Math.abs(lenses.get(i).ffEqMm - primaryBackFf);
+                  if (diff < bestDiff) {
+                    bestDiff = diff;
+                    mainIdx = i;
+                  }
+                }
+
+                float mainFf = lenses.isEmpty() ? primaryBackFf : lenses.get(mainIdx).ffEqMm;
+
+                // Synthesize ultrawide / telephoto stops from CONTROL_ZOOM_RATIO_RANGE if OEM hid physical lens IDs
+                if (!lenses.isEmpty()) {
+                  LensSpec base = lenses.get(mainIdx);
+                  boolean hasUltrawide = lenses.get(0).ffEqMm < mainFf * 0.80f;
+                  boolean hasTele = lenses.get(lenses.size() - 1).ffEqMm > mainFf * 1.6f;
+
+                  if (!hasUltrawide && logicalMinZoom <= 0.75f) {
+                    float zW = Math.max(0.5f, Math.round(logicalMinZoom * 10f) / 10f);
+                    LensSpec uw = new LensSpec();
+                    uw.cameraId = primaryBackId;
+                    uw.physFocalMm = base.physFocalMm;
+                    uw.physW = base.physW;
+                    uw.physH = base.physH;
+                    uw.ffEqMm = mainFf * zW;
+                    uw.mp = base.mp;
+                    uw.zoomRatio = zW;
+                    uw.useZoomRatio = true;
+                    lenses.add(0, uw);
+                  }
+                  if (!hasTele && logicalMaxZoom >= 2.0f) {
+                    float zT = logicalMaxZoom >= 3.0f ? 3.0f : 2.0f;
+                    LensSpec tele = new LensSpec();
+                    tele.cameraId = primaryBackId;
+                    tele.physFocalMm = base.physFocalMm;
+                    tele.physW = base.physW;
+                    tele.physH = base.physH;
+                    tele.ffEqMm = mainFf * zT;
+                    tele.mp = base.mp;
+                    tele.zoomRatio = zT;
+                    tele.useZoomRatio = true;
+                    lenses.add(tele);
+                  }
+                  mainIdx = lenses.indexOf(base);
+                  if (mainIdx < 0) mainIdx = 0;
+                }
+
+                for (int i = 0; i < lenses.size(); i++) {
+                  LensSpec ls = lenses.get(i);
+                  if (i == mainIdx) {
+                    ls.isMain = true;
+                    ls.label = "1x";
+                  } else {
+                    ls.isMain = false;
+                    float ratio = ls.ffEqMm / mainFf;
+                    if (ratio < 1.0f) {
+                      ls.label = String.format(Locale.US, "%.1fx", Math.max(0.4f, ratio));
+                    } else if (Math.abs(ratio - Math.round(ratio)) < 0.15f) {
+                      ls.label = Math.round(ratio) + "x";
+                    } else {
+                      ls.label = String.format(Locale.US, "%.1fx", ratio);
+                    }
+                  }
+                }
+
+                StringBuilder sb = new StringBuilder();
+                sb.append("{");
+                sb.append("\"deviceModel\":\"").append(escJson(deviceModel)).append("\",");
+                sb.append("\"lenses\":[");
+                for (int i = 0; i < lenses.size(); i++) {
+                  LensSpec ls = lenses.get(i);
+                  if (i > 0) sb.append(",");
+                  sb.append("{");
+                  sb.append("\"cameraId\":\"").append(escJson(ls.cameraId)).append("\",");
+                  sb.append("\"label\":\"").append(escJson(ls.label)).append("\",");
+                  sb.append(String.format(Locale.US, "\"ffEqMm\":%.2f,", ls.ffEqMm));
+                  sb.append(String.format(Locale.US, "\"physFocalMm\":%.2f,", ls.physFocalMm));
+                  sb.append(String.format(Locale.US, "\"physW\":%.2f,", ls.physW));
+                  sb.append(String.format(Locale.US, "\"physH\":%.2f,", ls.physH));
+                  sb.append(String.format(Locale.US, "\"mp\":%.1f,", ls.mp));
+                  sb.append(String.format(Locale.US, "\"zoomRatio\":%.2f,", ls.zoomRatio));
+                  sb.append("\"useZoomRatio\":").append(ls.useZoomRatio ? "true" : "false").append(",");
+                  sb.append("\"isMain\":").append(ls.isMain ? "true" : "false");
+                  sb.append("}");
+                }
+                sb.append("]}");
+                return sb.toString();
+              }
+            }
+
+            private void applyFullscreen() {
+              getWindow().addFlags(
+                  WindowManager.LayoutParams.FLAG_FULLSCREEN
+                  | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+                  | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+              );
+              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                WindowManager.LayoutParams lp = getWindow().getAttributes();
+                lp.layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                getWindow().setAttributes(lp);
+              }
+              getWindow().getDecorView().setSystemUiVisibility(
+                  View.SYSTEM_UI_FLAG_FULLSCREEN
+                  | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                  | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                  | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                  | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                  | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+              );
+            }
+
+            @Override
+            protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              applyFullscreen();
+              w = new WebView(this);
+              setContentView(w);
+              WebSettings s = w.getSettings();
+              s.setJavaScriptEnabled(true);
+              s.setDomStorageEnabled(true);
+              s.setMediaPlaybackRequiresUserGesture(false);
+              s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+              w.addJavascriptInterface(new Bridge(), "Android");
+              final WebViewAssetLoader l = new WebViewAssetLoader.Builder()
+                  .addPathHandler("/assets/", new WebViewAssetLoader.AssetsPathHandler(this)).build();
+              w.setWebViewClient(new WebViewClient() {
+                @Override
+                public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
+                  return l.shouldInterceptRequest(r.getUrl());
+                }
+              });
+              w.setWebChromeClient(new WebChromeClient() {
+                @Override
+                public void onPermissionRequest(final PermissionRequest r) {
+                  runOnUiThread(new Runnable() {
+                    public void run() {
+                      if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                        r.grant(r.getResources());
+                      } else {
+                        pendingWebPerm = r;
+                        requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA_WEB);
+                      }
+                    }
+                  });
+                }
+              });
+              w.loadUrl("https://appassets.androidplatform.net/assets/index.html");
+            }
+
+            @Override
+            public void onConfigurationChanged(Configuration newConfig) {
+              super.onConfigurationChanged(newConfig);
+              applyFullscreen();
+              if (nativeCamWanted && w != null) {
+                final int rotDeg = computeStreamRotation(activeSensorOri);
+                w.evaluateJavascript(
+                    "window.onNativeZoomUpdated && window.onNativeZoomUpdated(" + activeZoomRatio + "," + rotDeg + ");",
+                    null
+                );
+              }
+            }
+
+            @Override
+            protected void onResume() {
+              super.onResume();
+              applyFullscreen();
+              if (nativeCamWanted && cameraDevice == null) {
+                openNativeCamera(activeCameraId, activeZoomRatio);
+              }
+            }
+
+            @Override
+            protected void onPause() {
+              super.onPause();
+              if (camHandler != null) {
+                camHandler.post(new Runnable() {
+                  public void run() {
+                    closeNativeCamera();
+                  }
+                });
+              }
+            }
+
+            @Override
+            protected void onDestroy() {
+              super.onDestroy();
+              nativeCamWanted = false;
+              closeNativeCamera();
+              try {
+                if (mjpegServer != null) mjpegServer.close();
+              } catch (Throwable ignored) {}
+              if (camThread != null) {
+                camThread.quitSafely();
+                camThread = null;
+              }
+            }
+
+            @Override
+            public void onWindowFocusChanged(boolean hasFocus) {
+              super.onWindowFocusChanged(hasFocus);
+              if (hasFocus) {
+                applyFullscreen();
+              }
+            }
+
+            @Override
+            public void onBackPressed() {
+              if (w != null) {
+                w.evaluateJavascript(
+                    "(function(){ return (window.handleNativeBack && window.handleNativeBack()) ? '1' : '0'; })()",
+                    new android.webkit.ValueCallback<String>() {
+                      @Override
+                      public void onReceiveValue(String value) {
+                        if (value == null || !value.contains("1")) {
+                          MainActivity.super.onBackPressed();
+                        }
+                      }
+                    }
+                );
+              } else {
+                super.onBackPressed();
+              }
+            }
+
+            @Override
+            protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+              super.onActivityResult(requestCode, resultCode, data);
+              applyFullscreen();
+              if (requestCode == REQ_PICK_LUT && resultCode == RESULT_OK && data != null && data.getData() != null) {
+                Uri uri = data.getData();
+                String fileName = "custom.cube";
+                try {
+                  Cursor cursor = getContentResolver().query(uri, null, null, null, null);
+                  if (cursor != null) {
+                    int nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                    if (cursor.moveToFirst() && nameIdx >= 0) {
+                      fileName = cursor.getString(nameIdx);
+                    }
+                    cursor.close();
+                  }
+                } catch (Throwable ignored) {}
+
+                try {
+                  InputStream is = getContentResolver().openInputStream(uri);
+                  if (is != null) {
+                    BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8));
+                    StringBuilder sb = new StringBuilder();
+                    String line;
+                    while ((line = br.readLine()) != null) {
+                      sb.append(line).append('\n');
+                    }
+                    br.close();
+                    String b64Text = Base64.encodeToString(sb.toString().getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
+                    final String fName = fileName;
+                    final String b64Arg = b64Text;
+                    runOnUiThread(new Runnable() {
+                      public void run() {
+                        if (w != null) {
+                          w.evaluateJavascript("window.onNativeLutSelected && window.onNativeLutSelected(\"" + escJson(fName) + "\", \"" + b64Arg + "\");", null);
+                        }
+                      }
+                    });
+                  }
+                } catch (Throwable ignored) {}
+              }
+            }
+
+            @Override
+            public void onRequestPermissionsResult(int c, String[] p, int[] g) {
+              applyFullscreen();
+              if (c == REQ_CAMERA_NATIVE) {
+                if (g.length > 0 && g[0] == PackageManager.PERMISSION_GRANTED && nativeCamWanted) {
+                  openNativeCamera(activeCameraId, activeZoomRatio);
+                }
+              } else if (pendingWebPerm != null) {
+                if (g.length > 0 && g[0] == PackageManager.PERMISSION_GRANTED) pendingWebPerm.grant(pendingWebPerm.getResources());
+                else pendingWebPerm.deny();
+                pendingWebPerm = null;
+              }
+            }
+          }
+          EOF_FILE
+          mkdir -p proj/app/src/main/assets proj/app/src/main/res/mipmap-xxxhdpi
+          cp index.html proj/app/src/main/assets/index.html
+          base64 -d > proj/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png <<'EOF_B64'
+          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
+          3bsk23gMoEg+CMYJZ2cP2fwEWG0AtCBCqZFPnhpJfWwiFcVyDggZnqAUUQ0BW/7RydKla9BJJXGpf2dSgAPV/vQyMZhVPALbY17C
+          mFRpb/KEGLeW0WNgoWNldAu2/9LmDVggDwhIV6M7JdgC3JKzk34vmHNDFxVDDbFx9GzAf6M0JuVnT0yoijwiqMyToCqaHd3PIBgG
+          envJZjauhjZcuPrvR3MnQC7oE0ZtsD0bjw09cQjoCXWODj6pCdyDFaQUENNUayQFWMYWhBkLMsybADEef6l8MbXqLgCZ6f7o2mun
+          05MmmKwqXwp9fyVIZDLluSoYuapDezD4EPn5sxBX5dLFiwE7UqtOxk0jCTRTE4vAJOOd2ShBewEQb8qGTIQfJKk+gefCQ74loA8q
+          4wEhBwSNrnkhftt95H6d+ZCwd9Rvu+L5dqMYQrpP0dvlzWb3ANrDqW4dYSbGA1V4gqLbM4v4cpAPKMEvvioq3lgOZL02/sW2VzHe
+          Y6Yln4veykNBFYNmTsOCt3Fxc7fZ3Nnw1q3rfQkTzFc/LcZiLMZiLMZiLMZiLMZiLMZiLMZiLMZiLMZiLMZiLMZiLMZiLMZiLMZi
+          LMZiLMZiLMZiLMZiLMZiLMZiLMZiXNH4vwK3PCr2bQq7AAAAAElFTkSuQmCC
+          EOF_B64
+          cp proj/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png proj/app/src/main/res/mipmap-xxxhdpi/ic_launcher_round.png
+          keytool -genkeypair -noprompt -keystore proj/app/debug.p12 -storetype PKCS12 -storepass android -alias key0 -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+      - name: Build
+        working-directory: proj
+        run: gradle assembleDebug --no-daemon
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "build-${{ github.run_id }}" proj/app/build/outputs/apk/debug/app-debug.apk --repo "${{ github.repository }}" --target "${{ github.sha }}" --title "Viewfinder Pro APK" --notes "Debug build"
